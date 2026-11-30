@@ -38,7 +38,10 @@ do(SenderPid, ConnPid, Ref, Vsn, Topic, Partition, Batch, Opts) ->
 %% @doc Start the wolff_sender gen_server.
 -spec start_link(pid(), wolff:client_id(), kpro:topic(), kpro:partition()) -> {ok, pid()} | {error, any()}.
 start_link(Owner, ClientId, Topic, Partition) ->
-    gen_server:start_link(?MODULE, {Owner, ClientId, Topic, Partition}, []).
+    gen_server:start_link(
+        ?MODULE, {Owner, ClientId, Topic, Partition},
+        [{spawn_opt, [{message_queue_data, off_heap}]}]
+    ).
 
 %% gen_server callbacks
 
