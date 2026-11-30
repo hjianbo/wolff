@@ -132,8 +132,13 @@
                   , topic := topic()
                   , calls := ?EMPTY | calls()
                   , sender => pid()
+                  , heap_gc_batches => non_neg_integer() | reference()
                   , ?pop_linger_timer := false | reference()
                   }.
+
+-include("wolff_gc.hrl").
+
+-define(HEAP_GC_LOW_INFLIGHT, 8).
 
 %% @doc Start a per-partition producer worker.
 %% Configs:
@@ -358,6 +363,12 @@ handle_info({'DOWN', _, _, Conn, Reason}, #{conn := Conn} = St0) ->
   #{reconnect_timer := ?no_timer} = St0,
   St = mark_connection_down(St0, Reason),
   {noreply, St};
+handle_info({timeout, Ref, wolff_heap_gc}, #{heap_gc_batches := Ref, sent_reqs_count := Inflight} = St)
+when is_reference(Ref) ->
+  case Inflight =< ?HEAP_GC_LOW_INFLIGHT of
+    true -> {noreply, heap_gc_check(St)};
+    false -> {noreply, heap_gc_later(St)}
+  end;
 handle_info({'EXIT', _, Reason}, St) ->
   %% linked process died
   {stop, Reason, St};
@@ -743,11 +754,11 @@ clear_sent_and_ack_callers(ErrorCode, BaseOffset, St) ->
   wolff_metrics:inflight_set(Config, NewInflightCalls),
   ok = replayq_ack(Q, Q_AckRef),
   NewPendingAcks = evaluate_pending_ack_funs(PendingAcks, Calls, BaseOffset),
-  St#{sent_reqs := NewSentReqs,
-      sent_reqs_count := NewSentReqsCount,
-      inflight_calls := NewInflightCalls,
-      pending_acks := NewPendingAcks
-     }.
+  heap_gc_batch_done(St#{sent_reqs := NewSentReqs,
+                         sent_reqs_count := NewSentReqsCount,
+                         inflight_calls := NewInflightCalls,
+                         pending_acks := NewPendingAcks
+                        }).
 
 replayq_ack(_Q, ?no_queue_ack) ->
   ok;
