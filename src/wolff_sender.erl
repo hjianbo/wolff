@@ -23,7 +23,7 @@
 
 -behaviour(gen_server).
 
--export([start_link/4, do/8]).
+-export([start_link/4, do/8, reclaim_heap/1]).
 
 -include_lib("kafka_protocol/include/kpro.hrl").
 
@@ -38,10 +38,11 @@ do(SenderPid, ConnPid, Ref, Vsn, Topic, Partition, Batch, Opts) ->
 %% @doc Start the wolff_sender gen_server.
 -spec start_link(pid(), wolff:client_id(), kpro:topic(), kpro:partition()) -> {ok, pid()} | {error, any()}.
 start_link(Owner, ClientId, Topic, Partition) ->
-    gen_server:start_link(
-        ?MODULE, {Owner, ClientId, Topic, Partition},
-        [{spawn_opt, [{message_queue_data, off_heap}]}]
-    ).
+    gen_server:start_link(?MODULE, {Owner, ClientId, Topic, Partition}, []).
+
+-spec reclaim_heap(pid()) -> ok.
+reclaim_heap(Sender) ->
+    gen_server:cast(Sender, reclaim_heap).
 
 %% gen_server callbacks
 
@@ -56,11 +57,23 @@ handle_cast({send, ConnPid, Ref, Vsn, Topic, Partition, Batch, Opts}, State) ->
     Req = kpro_req_lib:produce(Vsn, Topic, Partition, Batch, Opts, Ref),
     ok = kpro:send(ConnPid, Req),
     {noreply, State};
+handle_cast(reclaim_heap, #{heap_gc_timer := _} = State) ->
+    {noreply, State};
+handle_cast(reclaim_heap, State) ->
+    {noreply, maybe_reclaim_heap(State)};
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info({timeout, Ref, reclaim_heap}, #{heap_gc_timer := Ref} = State) ->
+    {noreply, maybe_reclaim_heap(maps:remove(heap_gc_timer, State))};
 handle_info(_Info, State) ->
     {noreply, State}.
+
+maybe_reclaim_heap(State) ->
+    case wolff_producer:maybe_collect_heap() of
+        ok -> State;
+        retry -> State#{heap_gc_timer => wolff_producer:schedule_heap_gc()}
+    end.
 
 terminate(_Reason, _State) ->
     ok.
