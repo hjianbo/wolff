@@ -30,6 +30,8 @@
 %% gen_server callbacks
 -export([code_change/3, handle_call/3, handle_cast/2, handle_info/2, init/1, terminate/2]).
 
+-include("wolff_gc.hrl").
+
 -spec do(pid(), pid(), {alias, reference()}, kpro:vsn(),
          kpro:topic(), kpro:partition(), [kpro:msg_input()], kpro:produce_opts()) -> ok.
 do(SenderPid, ConnPid, Ref, Vsn, Topic, Partition, Batch, Opts) ->
@@ -52,10 +54,12 @@ handle_call(_Request, _From, State) ->
 handle_cast({send, ConnPid, Ref, Vsn, Topic, Partition, Batch, Opts}, State) ->
     Req = kpro_req_lib:produce(Vsn, Topic, Partition, Batch, Opts, Ref),
     ok = kpro:send(ConnPid, Req),
-    {noreply, State};
+    {noreply, heap_gc_batch_done(State)};
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info({timeout, Ref, wolff_heap_gc}, #{heap_gc_batches := Ref} = State) when is_reference(Ref) ->
+    {noreply, heap_gc_check(State)};
 handle_info(_Info, State) ->
     {noreply, State}.
 
