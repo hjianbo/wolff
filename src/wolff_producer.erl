@@ -22,6 +22,9 @@
 %% APIs
 -export([start_link/5, stop/1, notify_stop/2, send/3, send/4, send_sync/3]).
 
+%% Deferred heap GC shared with the partition sender.
+-export([schedule_heap_gc/0, maybe_collect_heap/0]).
+
 %% gen_server callbacks
 -export([code_change/3, handle_call/3, handle_cast/2, handle_continue/2, handle_info/2, init/1, terminate/2]).
 
@@ -99,6 +102,11 @@
 -define(no_queue_ack, no_queue_ack).
 -define(MAX_LINGER_BYTES, (10 bsl 20)).
 -define(EMPTY, empty).
+-define(HEAP_GC_BACKLOG_BYTES, (32 * 1024 * 1024)).
+-define(HEAP_GC_HIGH_INFLIGHT, 128).
+-define(HEAP_GC_LOW_INFLIGHT, 8).
+-define(HEAP_GC_MIN_OLD_HEAP_BYTES, (128 * 1024 * 1024)).
+-define(HEAP_GC_LOW_MAILBOX, 8).
 -define(SYNC_REF(Caller, Ref), {Caller, Ref}).
 -define(IS_SYNC_REF(Caller, Ref), ((is_reference(Caller) orelse is_pid(Caller)) andalso is_reference(Ref))).
 -define(DISCARD_OVERFLOW, "buffer_size_limit").
@@ -130,6 +138,7 @@
                   , topic := topic()
                   , calls := ?EMPTY | calls()
                   , sender => pid()
+                  , heap_gc => armed | reference()
                   }.
 
 %% @doc Start a per-partition producer worker.
@@ -334,6 +343,8 @@ handle_info({'DOWN', _, _, Conn, Reason}, #{conn := Conn} = St0) ->
   #{reconnect_timer := ?no_timer} = St0,
   St = mark_connection_down(St0, Reason),
   {noreply, St};
+handle_info({timeout, Ref, reclaim_heap}, #{heap_gc := Ref} = St) ->
+  {noreply, maybe_reclaim_heap(St#{heap_gc := armed})};
 handle_info({'EXIT', _, Reason}, St) ->
   %% linked process died
   {stop, Reason, St};
@@ -368,7 +379,7 @@ handle_leader_connection(#{topic := Topic, partition := Partition, conn := Conn}
              reconnect_attempts => 0, %% reset counter
              conn := Conn},
   St2 = get_produce_version(St1),
-  St3 = resend_sent_reqs(St2, ?reconnect),
+  St3 = resend_sent_reqs(maybe_arm_heap_gc(St2), ?reconnect),
   maybe_send_to_kafka(St3);
 handle_leader_connection(#{conn := Reason} = St) ->
   mark_connection_down(St#{reconnect_timer => ?no_timer}, Reason).
@@ -485,17 +496,89 @@ resend_sent_reqs(#{sent_reqs := SentReqs,
 maybe_send_to_kafka(#{conn := Conn, replayq := Q} = St) ->
   case replayq:count(Q) =:= 0 of
     true ->
-      %% nothing to send
-      St;
+      schedule_heap_gc_if_caught_up(St);
     false when is_pid(Conn) ->
-      %% has connection, try send
-      maybe_send_to_kafka_has_pending(St);
+      maybe_send_to_kafka_has_pending(maybe_arm_heap_gc(St));
     false ->
       %% no connection
       %% maybe the connection was closed after ideling
       %% re-connect is triggered immediately if this
       %% is the first attempt
       ensure_delayed_reconnect(St, no_delay_for_first_attempt)
+  end.
+
+maybe_arm_heap_gc(#{heap_gc := _} = St) ->
+  St;
+maybe_arm_heap_gc(#{replayq := Q, sent_reqs_count := Inflight} = St) ->
+  case Inflight >= ?HEAP_GC_HIGH_INFLIGHT orelse replayq:bytes(Q) >= ?HEAP_GC_BACKLOG_BYTES of
+    true -> St#{heap_gc => armed};
+    false -> St
+  end.
+
+schedule_heap_gc_if_caught_up(#{heap_gc := armed} = St) ->
+  case caught_up(St) of
+    true -> St#{heap_gc := schedule_heap_gc()};
+    false -> St
+  end;
+schedule_heap_gc_if_caught_up(St) ->
+  St.
+
+caught_up(#{conn := Conn, calls := ?EMPTY, replayq := Q, sent_reqs_count := Inflight})
+when is_pid(Conn), Inflight =< ?HEAP_GC_LOW_INFLIGHT ->
+  replayq:count(Q) =:= 0;
+caught_up(_) ->
+  false.
+
+maybe_reclaim_heap(#{sender := Sender} = St) ->
+  case caught_up(St) of
+    false -> St;
+    true ->
+      case maybe_collect_heap() of
+        retry ->
+          St#{heap_gc := schedule_heap_gc()};
+        ok ->
+          %% The cast follows the earlier batches from this producer even with acks=none.
+          ok = wolff_sender:reclaim_heap(Sender),
+          maps:remove(heap_gc, St)
+      end
+  end.
+
+-spec schedule_heap_gc() -> reference().
+schedule_heap_gc() ->
+  erlang:start_timer(1000 + erlang:phash2(self(), 500), self(), reclaim_heap).
+
+-spec maybe_collect_heap() -> ok | retry.
+maybe_collect_heap() ->
+  case erlang:process_info(self(), message_queue_len) of
+    {message_queue_len, Len} when Len =< ?HEAP_GC_LOW_MAILBOX ->
+      {garbage_collection_info, Info} = erlang:process_info(self(), garbage_collection_info),
+      OldHeapBytes = proplists:get_value(old_heap_block_size, Info) * erlang:system_info(wordsize),
+      case OldHeapBytes >= ?HEAP_GC_MIN_OLD_HEAP_BYTES of
+        true -> collect_heap();
+        false -> ok
+      end;
+    _ ->
+      retry
+  end.
+
+collect_heap() ->
+  Lock = {?MODULE, self()},
+  Nodes = [node()],
+  %% Serialize large full sweeps locally without waiting for a busy slot.
+  case global:set_lock(Lock, Nodes, 0) of
+    false -> retry;
+    true ->
+      try
+        case erlang:process_info(self(), message_queue_len) of
+          {message_queue_len, Len} when Len =< ?HEAP_GC_LOW_MAILBOX ->
+            true = erlang:garbage_collect(),
+            ok;
+          _ ->
+            retry
+        end
+      after
+        _ = global:del_lock(Lock, Nodes)
+      end
   end.
 
 maybe_send_to_kafka_has_pending(St) ->
